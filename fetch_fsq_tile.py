@@ -9,6 +9,21 @@ import duckdb
 def env(name: str, default: str = "") -> str:
     return (os.environ.get(name) or default).strip()
 
+def get_latest_overture_release() -> str:
+    try:
+        req = urllib.request.Request(
+            "https://stac.overturemaps.org/catalog.json",
+            headers={"User-Agent": "OnlaveoWorker/1.0"},
+        )
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+            latest = str(data.get("latest") or "").strip()
+            if latest:
+                return latest
+    except Exception as e:
+        print(f"STAC lookup fallback ({e})")
+    return "2026-12-16.0"
+
 def main():
     tile_lat = int(env("TILE_LAT"))
     tile_lng = int(env("TILE_LNG"))
@@ -22,49 +37,32 @@ def main():
     min_lng = round(tile_lng * step, 6)
     max_lng = round((tile_lng + 1) * step, 6)
 
-    print(f"Fetching FSQ tile ({tile_lat}, {tile_lng}) bbox=[{min_lat},{min_lng}]..[{max_lat},{max_lng}]")
+    release = get_latest_overture_release()
+    s3_path = f"s3://overturemaps-us-west-2/release/{release}/theme=places/type=place/*"
+    print(f"Fetching Overture {release} tile ({tile_lat}, {tile_lng}) bbox=[{min_lat},{min_lng}]..[{max_lat},{max_lng}]")
 
     con = duckdb.connect()
     con.execute("INSTALL httpfs; LOAD httpfs;")
-    con.execute("SET s3_region='us-east-1';")
-    con.execute("SET s3_url_style='path';")
-
-    # 최신 Foursquare OS Places 공개 S3 경로 자동 확인 (Apache 2.0)
-    s3_base = env("FSQ_S3_GLOB", "s3://fsq-os-places-us-east-1/release/dt=*/places/parquet/*.parquet")
-
-    # 가장 최신 릴리즈 dt= 파티션 찾기
-    try:
-        dt_rows = con.execute("""
-            SELECT DISTINCT regexp_extract(file, 'dt=([0-9-]+)', 1) AS dt
-            FROM glob('s3://fsq-os-places-us-east-1/release/dt=*/places/parquet/places-00000.zstd.parquet')
-            ORDER BY dt DESC
-            LIMIT 1
-        """).fetchall()
-        if dt_rows and dt_rows[0][0]:
-            latest_dt = dt_rows[0][0]
-            s3_base = f"s3://fsq-os-places-us-east-1/release/dt={latest_dt}/places/parquet/*.parquet"
-            print(f"Using FSQ release dt={latest_dt}")
-    except Exception as e:
-        print(f"Release discovery fallback ({e}), using glob: {s3_base}")
+    con.execute("INSTALL spatial; LOAD spatial;")
+    con.execute("SET s3_region='us-west-2';")
 
     query = f"""
         SELECT
-            fsq_place_id AS source_key,
-            upper(coalesce(country, '')) AS country_code,
-            coalesce(name, '') AS name_local,
-            coalesce(address, '') AS address,
-            coalesce(locality, '') AS locality,
-            coalesce(region, '') AS region_name,
-            coalesce(CAST(fsq_category_labels AS VARCHAR), '') AS cat_detail,
-            CAST(latitude AS DOUBLE) AS lat,
-            CAST(longitude AS DOUBLE) AS lng
-        FROM read_parquet('{s3_base}', hive_partitioning=true)
-        WHERE bbox.ymin <= {max_lat} AND bbox.ymax >= {min_lat}
-          AND bbox.xmin <= {max_lng} AND bbox.xmax >= {min_lng}
-          AND latitude BETWEEN {min_lat} AND {max_lat}
-          AND longitude BETWEEN {min_lng} AND {max_lng}
-          AND date_closed IS NULL
-          AND name IS NOT NULL AND name <> ''
+            id AS source_key,
+            upper(coalesce(addresses[1].country, '')) AS country_code,
+            coalesce(names.primary, '') AS name_local,
+            coalesce(addresses[1].freeform, '') AS address,
+            coalesce(addresses[1].locality, '') AS locality,
+            coalesce(addresses[1].region, '') AS region_name,
+            coalesce(taxonomy.primary, '') AS cat_detail,
+            ST_Y(geometry) AS lat,
+            ST_X(geometry) AS lng
+        FROM read_parquet('{s3_path}', hive_partitioning=1)
+        WHERE bbox.xmin BETWEEN {min_lng} AND {max_lng}
+          AND bbox.ymin BETWEEN {min_lat} AND {max_lat}
+          AND names.primary IS NOT NULL AND names.primary <> ''
+          AND coalesce(confidence, 0) >= 0.4
+        ORDER BY coalesce(confidence, 0) DESC
         LIMIT {max_rows}
     """
 
@@ -79,10 +77,10 @@ def main():
         d["locality"] = (d["locality"] or "").strip()[:80]
         d["region_name"] = (d["region_name"] or "").strip()[:60]
         d["cat_detail"] = (d["cat_detail"] or "").strip()[:60]
-        if d["source_key"] and d["name_local"]:
+        if d["source_key"] and d["name_local"] and d["lat"] is not None and d["lng"] is not None:
             rows.append(d)
 
-    print(f"Extracted {len(rows)} FSQ places")
+    print(f"Extracted {len(rows)} Overture places")
 
     payload = json.dumps({
         "tile_lat": tile_lat,
@@ -100,7 +98,7 @@ def main():
             "Content-Type": "application/json",
             "Content-Encoding": "gzip",
             "X-FSQ-Token": webhook_token,
-            "User-Agent": "OnlaveoFSQWorker/1.0",
+            "User-Agent": "OnlaveoWorker/1.0",
         },
     )
     try:
